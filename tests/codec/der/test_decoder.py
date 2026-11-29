@@ -5,6 +5,7 @@
 # License: https://pyasn1.readthedocs.io/en/latest/license.html
 #
 import sys
+import time
 import unittest
 
 from tests.base import BaseTestCase
@@ -16,6 +17,66 @@ from pyasn1.type import univ
 from pyasn1.codec.der import decoder
 from pyasn1.codec.der import encoder
 from pyasn1.error import PyAsn1Error
+
+
+def encode_length(length):
+    if length < 128:
+        return bytes([length])
+
+    lengthBytes = length.to_bytes((length.bit_length() + 7) // 8, 'big')
+    return bytes([0x80 | len(lengthBytes)]) + lengthBytes
+
+
+# DER inherits BER's fragment assemblers and REAL decoder unchanged, so it
+# inherited the quadratic accumulation as well. Constructed string forms are
+# prohibited by DER, but its schema-driven path reaches the inherited
+# assemblers through a fully inherited TYPE_MAP, which is why the mirrors
+# below decode with an asn1Spec. Budget rationale: see the same constant in
+# tests/codec/ber/test_decoder.py.
+LINEAR_DECODE_BUDGET = 3.0
+
+
+class LargeValueTestCase(BaseTestCase):
+    """Base for tests decoding multi-kilobyte values.
+
+    The debug logger is turned off so the timing measures the decoder, not
+    the log formatting; see the same class in tests/codec/ber/test_decoder.py.
+    """
+
+    def setUp(self):
+        from pyasn1 import debug
+        BaseTestCase.setUp(self)
+        debug.setLogger(None)
+
+
+def decode_time(substrate, decode=decoder.decode, **kwargs):
+    started = time.perf_counter()
+    value, rest = decode(substrate, **kwargs)
+    return value, rest, time.perf_counter() - started
+
+
+def manyBitStringFragments(count, payload=b'\xa5' * 128):
+    """Construct a definite-length BIT STRING of primitive fragments."""
+    fragment = bytes((0x03,)) + encode_length(len(payload) + 1) + \
+        b'\x00' + payload
+    body = fragment * count
+
+    return bytes((0x23,)) + encode_length(len(body)) + body
+
+
+def manyOctetStringFragments(count, payload=b'\xa5' * 128):
+    """Construct a definite-length OCTET STRING of primitive fragments."""
+    fragment = bytes((0x04,)) + encode_length(len(payload)) + payload
+    body = fragment * count
+
+    return bytes((0x24,)) + encode_length(len(body)) + body
+
+
+def longMantissaReal(octetCount):
+    """Construct a binary-encoded REAL with an *octetCount*-octet mantissa."""
+    payload = b'\x80\x00' + b'\xa5' * octetCount
+
+    return bytes((0x09,)) + encode_length(len(payload)) + payload
 
 
 class BitStringDecoderTestCase(BaseTestCase):
@@ -103,6 +164,90 @@ class RealDecoderTestCase(BaseTestCase):
 
         assert tuple(value) == (-1, 2, 76354972)
         assert rest == b''
+
+
+class ConstructedBitStringLinearTimeTestCase(LargeValueTestCase):
+    """DER's schema-driven path must assemble many fragments in linear time.
+
+    DER rejects constructed string forms without a schema, but with an
+    ``asn1Spec`` it reaches BER's inherited ``BitStringPayloadDecoder``
+    through the fully inherited ``TYPE_MAP``; that assembler used to be
+    quadratic. See ConstructedBitStringLinearTimeTestCase in
+    tests/codec/ber/test_decoder.py for the defect this pins.
+    """
+    FRAGMENTS = 32768
+    PAYLOAD = b'\xa5' * 128
+
+    def testValue(self):
+        value, rest = decoder.decode(
+            manyBitStringFragments(self.FRAGMENTS, self.PAYLOAD),
+            asn1Spec=univ.BitString())
+
+        assert rest == b''
+        assert len(value) == self.FRAGMENTS * len(self.PAYLOAD) * 8
+        assert value.asOctets() == self.PAYLOAD * self.FRAGMENTS
+
+    def testWithinBudget(self):
+        substrate = manyBitStringFragments(self.FRAGMENTS, self.PAYLOAD)
+
+        value, rest, elapsed = decode_time(
+            substrate, asn1Spec=univ.BitString())
+
+        assert rest == b''
+        assert value.asOctets() == self.PAYLOAD * self.FRAGMENTS
+        assert elapsed < LINEAR_DECODE_BUDGET, \
+            'decoding %d BIT STRING fragments took %.2fs' % (
+                self.FRAGMENTS, elapsed)
+
+
+class ConstructedOctetStringLinearTimeTestCase(LargeValueTestCase):
+    """DER's schema-driven path must assemble many fragments in linear time."""
+    FRAGMENTS = 131072
+    PAYLOAD = b'\xa5' * 128
+
+    def testValue(self):
+        value, rest = decoder.decode(
+            manyOctetStringFragments(self.FRAGMENTS, self.PAYLOAD),
+            asn1Spec=univ.OctetString())
+
+        assert rest == b''
+        assert value.asOctets() == self.PAYLOAD * self.FRAGMENTS
+
+    def testWithinBudget(self):
+        substrate = manyOctetStringFragments(self.FRAGMENTS, self.PAYLOAD)
+
+        value, rest, elapsed = decode_time(
+            substrate, asn1Spec=univ.OctetString())
+
+        assert rest == b''
+        assert value.asOctets() == self.PAYLOAD * self.FRAGMENTS
+        assert elapsed < LINEAR_DECODE_BUDGET, \
+            'decoding %d OCTET STRING fragments took %.2fs' % (
+                self.FRAGMENTS, elapsed)
+
+
+class LongMantissaRealLinearTimeTestCase(LargeValueTestCase):
+    """DER must decode a binary REAL in linear time in its mantissa length."""
+    OCTETS = 393216
+
+    def testValue(self):
+        value, rest = decoder.decode(longMantissaReal(self.OCTETS))
+
+        assert rest == b''
+        assert tuple(value) == (
+            int.from_bytes(b'\xa5' * self.OCTETS, 'big'), 2, 0)
+
+    def testWithinBudget(self):
+        substrate = longMantissaReal(self.OCTETS)
+
+        value, rest, elapsed = decode_time(substrate)
+
+        assert rest == b''
+        assert tuple(value) == (
+            int.from_bytes(b'\xa5' * self.OCTETS, 'big'), 2, 0)
+        assert elapsed < LINEAR_DECODE_BUDGET, \
+            'decoding a %d-octet REAL mantissa took %.2fs' % (
+                self.OCTETS, elapsed)
 
 
 class SequenceDecoderWithUntaggedOpenTypesTestCase(BaseTestCase):

@@ -1,6 +1,12 @@
 Revision 0.7.0, released XX-XX-2026
 ---------------------------------------
 
+- Fixed quadratic decoding time in BER/CER/DER for three attacker-controlled
+  inputs, so decode time now grows linearly with input size: constructed
+  BIT STRING and OCTET STRING values split into many small fragments (the
+  assemblers rebuilt the whole value once per fragment), and binary-encoded
+  REAL values with long exponents or mantissas (folded octet by octet into a
+  growing integer). Decoded values are unchanged
 - Fixed OverflowError from BER/CER/DER length values that fit in the
   supported 8-octet length field but exceed the platform maximum readable
   size. Such oversized definite lengths are now rejected with PyAsn1Error.

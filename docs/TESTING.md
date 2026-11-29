@@ -40,7 +40,7 @@ python -m unittest tests.type.test_univ
 There is also a hand-registered aggregate runner, `python -m tests`, discussed
 under [suite registration](#suite-registration-the-silent-failure) below. It
 and `discover` should always report the same test count; both currently report
-1261 tests. A divergence means a module is missing from a `__main__.py` list.
+1285 tests. A divergence means a module is missing from a `__main__.py` list.
 
 ### The gates, and which Python version runs each
 
@@ -259,6 +259,23 @@ the absent component the test is trying to prove untouched.
 
 **`self.subTest`** appears only in that newest module. It is fine to use in
 new cross-product tests and unnecessary elsewhere.
+
+**Timing tests for complexity regressions.** Where a fix changes algorithm
+complexity rather than results, a value assertion alone cannot catch a
+regression. The `*LinearTimeTestCase` classes in `tests/codec/ber/`,
+`tests/codec/cer/` and `tests/codec/der/test_decoder.py` decode a
+multi-megabyte substrate and assert both the decoded value and a wall-clock
+budget (`LINEAR_DECODE_BUDGET`), sized so the linear implementation decodes
+the largest case in under a second and the quadratic one needs more than ten.
+Two rules make such a test meaningful. Assert the value too, so a faster
+decode cannot pass by dropping fragments. And derive the class from
+`LargeValueTestCase`, not `BaseTestCase` directly: that override turns the
+debug logger off, as `NonStreamingCompatibilityTestCase` does, because the
+baseline harness leaves it on and its hexification of a multi-megabyte value
+costs more than the decode and distorts the measurement. Set the budget from
+measured numbers on the development machine with several-fold headroom in
+both directions; a timing test that fails on a slow or fast runner is worse
+than none.
 
 ## Layout
 

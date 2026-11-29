@@ -717,6 +717,18 @@ and truncates, without raising, the large mantissas that do construct. The
 encoder carries its own, older REAL bounds, inventoried under
 [Encoder guards](#encoder-guards).
 
+The type-layer bound above is about *converting* a stored REAL to float. The
+decoder has its own, earlier cost: building the stored `(mantissa, base,
+exponent)` tuple from the wire. `RealPayloadDecoder.valueDecoder` used to
+fold the exponent and mantissa one octet at a time into growing integers,
+which is quadratic in their length, and the wire lets a sender pick a
+mantissa of any length. It now converts each in a single
+`int.from_bytes` call, the sign coming from `signed=True` on the exponent
+(two's complement) and from the form octet on the mantissa. This is a
+complexity fix, not a limit: values are unchanged, pinned by
+`LongMantissaRealLinearTimeTestCase` in `tests/codec/ber/test_decoder.py`
+and its CER/DER mirrors.
+
 ## The codec family
 
 The second act is the translation between the object graph and bytes. pyasn1
@@ -1417,7 +1429,7 @@ the single `yield value` at the end of `__call__` delivers the result.
 
 Reordering the `if` blocks only changes how many `while` trips a transition
 costs; swapping `stTryAsExplicitTag` above `stDecodeValue` in a scratch copy
-left all 1,261 tests passing. Treat the order as a performance detail with
+left every test passing. Treat the order as a performance detail with
 nothing to gain from touching it. Hard-coding a raise in place of
 `defaultErrorState`, by contrast, removes the only supported way to build a
 lenient decoder.
@@ -1694,6 +1706,8 @@ type system rather than the decoder; its mechanism is described in
 | `MAX_LENGTH_OCTETS` | 8 octets | the `stDecodeLength` block of `SingleItemDecoder.__call__`, before any length octet is read | An oversized length header produced an `OverflowError` escaping as a non-`PyAsn1Error` | No CVE; issue #54 / PR #100, 0.6.3, commit `6d40bde`, `CHANGES.rst` under `Revision 0.6.3` |
 | `length > sys.maxsize` guard | platform-dependent | inline in the `stDecodeLength` block, after length accumulation; no named constant | An 8-octet length can still encode 2^64-1, which no `read()` can satisfy | No CVE; PR #108, commit `100f3af`, `CHANGES.rst` under the pending `Revision 0.7.0`; on `main` before the 0.6.4 release-prep commit, but absent from the shipped `v0.6.4` tag lineage |
 | *Supplementary:* OID arcs accumulate in a list | not numeric | `ObjectIdentifierPayloadDecoder.valueDecoder` / `RelativeOIDPayloadDecoder.valueDecoder`: `list.append` per arc, one `tuple()` at the final yield | The previous `oid += (subId,)` was quadratic in arc count | CVE-2026-59885 / GHSA-8ppf-4f7h-5ppj, 0.6.4, commit `5932cc8`, `CHANGES.rst` under `Revision 0.6.4` |
+| *Supplementary:* constructed string fragments accumulate in one buffer | not numeric | `BitStringPayloadDecoder._appendFragment` / `_assembleBitString`, and the `bytearray` accumulators in `OctetStringPayloadDecoder.valueDecoder` / `indefLenValueDecoder` and `AnyPayloadDecoder.indefLenValueDecoder` | Both assemblers rebuilt the whole accumulated value once per fragment (BIT STRING via `fromOctetString(prepend=...)`, OCTET STRING/ANY via `bytes +=`), quadratic in fragment count | `CHANGES.rst` under the pending `Revision 0.7.0` |
+| *Supplementary:* REAL exponent and mantissa convert in one call | not numeric | `RealPayloadDecoder.valueDecoder`: `int.from_bytes(..., signed=True)` for the exponent and `int.from_bytes(...)` for the mantissa | The previous per-octet `e <<= 8` / `p <<= 8` loops were quadratic in the mantissa length, which the wire lets a sender choose freely | `CHANGES.rst` under the pending `Revision 0.7.0` |
 
 The checks fire before the value they guard is materialized: the tag limit
 before the shift, the length-octet limit before the octets are read, the OID
@@ -1722,7 +1736,19 @@ chain sustains converts a clean `PyAsn1Error` back into `RecursionError`
 (`testNoRecursionError`'s closing `except RecursionError` arm in
 `tests/codec/ber/test_decoder.py` pins the distinction). Reverting the OID
 accumulator to tuple concatenation reintroduces CVE-2026-59885 with no test
-failure: the fix changed complexity, not results.
+failure: the fix changed complexity, not results. The constructed-string and
+REAL complexity fixes are in the same category, but unlike the OID one they
+ship timing tests: `ConstructedBitStringLinearTimeTestCase`,
+`ConstructedOctetStringLinearTimeTestCase` and
+`LongMantissaRealLinearTimeTestCase` in `tests/codec/ber/test_decoder.py`,
+with same-named mirrors in `tests/codec/cer/test_decoder.py` and
+`tests/codec/der/test_decoder.py`. Each decodes a multi-megabyte substrate
+and asserts both the decoded value and a wall-clock budget
+(`LINEAR_DECODE_BUDGET`), so reverting to per-fragment copying or per-octet
+shifting fails the suite rather than passing silently. The budget is a
+coarse backstop with several-fold headroom in both directions, not a
+benchmark: it catches a return to quadratic complexity, not a constant-factor
+slowdown.
 
 ### Encoder guards
 

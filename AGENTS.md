@@ -129,7 +129,11 @@ downstream callers depend on. Rationale in
   instantiation still resolve. Encoders deliberately still read
   `asn1Spec.componentType`; do not "fix" them to match.
 - **Denial-of-service guardrails on attacker-controlled input:** accumulate
-  into a list and convert once (never `tuple += (x,)`); never evaluate
+  into a list and convert once (never `tuple += (x,)`); never rebuild a
+  growing `bytes`/`BitString` once per input fragment (`bytes +=` inside a
+  loop, or `fromOctetString(prepend=...)`), buffer into a `bytearray` or
+  assemble bitwise instead; convert input octets to integers with
+  `int.from_bytes`, never a per-octet `<<= 8` loop; never evaluate
   `pow`/`**`/`<<` with an *unbounded* input-derived exponent, bounding it
   first the way `Real.__float__` does; route `str()` of a possibly-huge
   integer through a hex fallback, since Python 3.11+ raises past

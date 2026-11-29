@@ -9,6 +9,7 @@ import io
 import os
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 
@@ -32,6 +33,71 @@ def encode_length(length):
 
     lengthBytes = length.to_bytes((length.bit_length() + 7) // 8, 'big')
     return bytes([0x80 | len(lengthBytes)]) + lengthBytes
+
+
+# Constructed-form assembly used to accumulate fragment by fragment into a
+# growing immutable object, which is quadratic in the number of fragments.
+# The tests below decode substrates built from many fragments and bound the
+# wall-clock time. On the development machine the linear implementation
+# decodes the largest case in well under a second while the quadratic one
+# needs more than ten seconds for the same input, so the budget below leaves
+# several-fold headroom in both directions and stays insensitive to runner
+# speed.
+LINEAR_DECODE_BUDGET = 3.0
+
+
+class LargeValueTestCase(BaseTestCase):
+    """Base for tests decoding multi-kilobyte values.
+
+    ``BaseTestCase`` leaves the debug logger on, which hexifies every
+    decoded value into the log and costs more than the decode itself at
+    these sizes (a large BIT STRING also trips the interpreter's
+    integer-to-string digit limit inside the log format). Turn it off the
+    same way ``NonStreamingCompatibilityTestCase`` does, so both the timing
+    and the value assertions measure the decoder alone.
+    """
+
+    def setUp(self):
+        from pyasn1 import debug
+        BaseTestCase.setUp(self)
+        debug.setLogger(None)
+
+
+def decode_time(substrate, decode=decoder.decode, **kwargs):
+    started = time.perf_counter()
+    value, rest = decode(substrate, **kwargs)
+    return value, rest, time.perf_counter() - started
+
+
+def manyBitStringFragments(count, payload=b'\xa5' * 128, trailingBits=0,
+                           indefinite=True):
+    """Construct a BIT STRING of *count* primitive fragments."""
+    fragment = bytes((0x03,)) + encode_length(len(payload) + 1) + \
+        bytes((trailingBits,)) + payload
+    body = fragment * count
+
+    if indefinite:
+        return bytes((0x23, 0x80)) + body + b'\x00\x00'
+
+    return bytes((0x23,)) + encode_length(len(body)) + body
+
+
+def manyOctetStringFragments(count, payload=b'\xa5' * 128, indefinite=True):
+    """Construct an OCTET STRING of *count* primitive fragments."""
+    fragment = bytes((0x04,)) + encode_length(len(payload)) + payload
+    body = fragment * count
+
+    if indefinite:
+        return bytes((0x24, 0x80)) + body + b'\x00\x00'
+
+    return bytes((0x24,)) + encode_length(len(body)) + body
+
+
+def longMantissaReal(octetCount):
+    """Construct a binary-encoded REAL with an *octetCount*-octet mantissa."""
+    payload = b'\x80\x00' + b'\xa5' * octetCount
+
+    return bytes((0x09,)) + encode_length(len(payload)) + payload
 
 
 class LargeTagDecoderTestCase(BaseTestCase):
@@ -201,6 +267,75 @@ class BitStringDecoderTestCase(BaseTestCase):
             assert 0, 'accepted mis-encoded bit-string constructed out of an integer'
 
 
+class ConstructedBitStringLinearTimeTestCase(LargeValueTestCase):
+    """Decoding many BIT STRING fragments must be linear in their number.
+
+    Fragment assembly used to rebuild the whole accumulated value per
+    fragment, so a few hundred kilobytes split into a few hundred thousand
+    one-octet fragments took seconds (CVE-style quadratic blowup). Each
+    case also asserts the decoded value, so the speedup cannot come from
+    dropping fragments.
+    """
+    FRAGMENTS = 32768
+    PAYLOAD = b'\xa5' * 128
+
+    def testIndefModeValue(self):
+        value, rest = decoder.decode(
+            manyBitStringFragments(self.FRAGMENTS, self.PAYLOAD))
+
+        assert rest == b''
+        assert len(value) == self.FRAGMENTS * len(self.PAYLOAD) * 8
+        assert value.asOctets() == self.PAYLOAD * self.FRAGMENTS
+
+    def testDefModeValue(self):
+        value, rest = decoder.decode(
+            manyBitStringFragments(self.FRAGMENTS, self.PAYLOAD,
+                                   indefinite=False))
+
+        assert rest == b''
+        assert value.asOctets() == self.PAYLOAD * self.FRAGMENTS
+
+    def testFragmentsWithTrailingBits(self):
+        # Each fragment drops one bit, so fragments do not land on octet
+        # boundaries; the last one carries the total bit length.
+        count = 4096
+        value, rest = decoder.decode(
+            manyBitStringFragments(count, self.PAYLOAD, trailingBits=1))
+
+        assert rest == b''
+        assert len(value) == count * (len(self.PAYLOAD) * 8 - 1)
+
+        # Every fragment contributes its payload minus the dropped bit,
+        # taken from the most significant end: 0xA5 -> 1010010.
+        firstBits = format(self.PAYLOAD[0] >> 1, '07b')
+        assert firstBits == '1010010'
+
+        for bit in range(7):
+            assert value[bit] == int(firstBits[bit])
+
+    def testIndefModeWithinBudget(self):
+        substrate = manyBitStringFragments(self.FRAGMENTS, self.PAYLOAD)
+
+        value, rest, elapsed = decode_time(substrate)
+
+        assert rest == b''
+        assert value.asOctets() == self.PAYLOAD * self.FRAGMENTS
+        assert elapsed < LINEAR_DECODE_BUDGET, \
+            'decoding %d BIT STRING fragments took %.2fs' % (
+                self.FRAGMENTS, elapsed)
+
+    def testDefModeWithinBudget(self):
+        substrate = manyBitStringFragments(self.FRAGMENTS, self.PAYLOAD,
+                                           indefinite=False)
+
+        value, rest, elapsed = decode_time(substrate)
+
+        assert rest == b''
+        assert elapsed < LINEAR_DECODE_BUDGET, \
+            'decoding %d BIT STRING fragments took %.2fs' % (
+                self.FRAGMENTS, elapsed)
+
+
 class OctetStringDecoderTestCase(BaseTestCase):
     def testDefMode(self):
         assert decoder.decode(
@@ -252,6 +387,55 @@ class OctetStringDecoderTestCase(BaseTestCase):
             substrateFun=lambda a, b, c: (b, b[c:])
         ) == (bytes(
             (4, 4, 81, 117, 105, 99, 4, 4, 107, 32, 98, 114, 4, 4, 111, 119, 110, 32, 4, 3, 102, 111, 120, 0, 0)), b'')
+
+
+class ConstructedOctetStringLinearTimeTestCase(LargeValueTestCase):
+    """Decoding many OCTET STRING fragments must be linear in their number.
+
+    Same accumulation defect as the BIT STRING assembler: concatenating
+    each fragment onto an immutable accumulator copies the whole value per
+    fragment. The decoded value is asserted alongside the timing so that a
+    faster decode cannot pass by losing fragments.
+    """
+    FRAGMENTS = 131072
+    PAYLOAD = b'\xa5' * 128
+
+    def testIndefModeValue(self):
+        value, rest = decoder.decode(
+            manyOctetStringFragments(self.FRAGMENTS, self.PAYLOAD))
+
+        assert rest == b''
+        assert value.asOctets() == self.PAYLOAD * self.FRAGMENTS
+
+    def testDefModeValue(self):
+        value, rest = decoder.decode(
+            manyOctetStringFragments(self.FRAGMENTS, self.PAYLOAD,
+                                     indefinite=False))
+
+        assert rest == b''
+        assert value.asOctets() == self.PAYLOAD * self.FRAGMENTS
+
+    def testIndefModeWithinBudget(self):
+        substrate = manyOctetStringFragments(self.FRAGMENTS, self.PAYLOAD)
+
+        value, rest, elapsed = decode_time(substrate)
+
+        assert rest == b''
+        assert value.asOctets() == self.PAYLOAD * self.FRAGMENTS
+        assert elapsed < LINEAR_DECODE_BUDGET, \
+            'decoding %d OCTET STRING fragments took %.2fs' % (
+                self.FRAGMENTS, elapsed)
+
+    def testDefModeWithinBudget(self):
+        substrate = manyOctetStringFragments(self.FRAGMENTS, self.PAYLOAD,
+                                             indefinite=False)
+
+        value, rest, elapsed = decode_time(substrate)
+
+        assert rest == b''
+        assert elapsed < LINEAR_DECODE_BUDGET, \
+            'decoding %d OCTET STRING fragments took %.2fs' % (
+                self.FRAGMENTS, elapsed)
 
 
 class ExpTaggedOctetStringDecoderTestCase(BaseTestCase):
@@ -818,6 +1002,48 @@ class RealDecoderTestCase(BaseTestCase):
             pass
         else:
             assert 0, 'accepted too-short real'
+
+
+class LongMantissaRealLinearTimeTestCase(LargeValueTestCase):
+    """Decoding a binary REAL must be linear in its mantissa length.
+
+    The mantissa (and exponent) used to be folded octet by octet into a
+    growing Python integer; each shift-in copies the accumulated digits,
+    so a long mantissa -- a length the wire lets the sender pick freely --
+    cost quadratic time. The decoded tuple is asserted alongside the
+    timing so a faster decode cannot pass by dropping mantissa octets.
+    """
+    OCTETS = 393216
+
+    def testValue(self):
+        value, rest = decoder.decode(longMantissaReal(self.OCTETS))
+
+        assert rest == b''
+        assert tuple(value) == (
+            int.from_bytes(b'\xa5' * self.OCTETS, 'big'), 2, 0)
+
+    def testExponentValue(self):
+        # Form 0x83 announces a following octet that gives the exponent
+        # length (2 here), so the exponent itself is two octets wide; the
+        # sign comes from the leading bit of its first octet.
+        payload = b'\x83' + b'\x02' + b'\x7f\xff' + b'\x01'
+        value, rest = decoder.decode(
+            bytes((0x09,)) + encode_length(len(payload)) + payload)
+
+        assert rest == b''
+        assert tuple(value) == (1, 2, 0x7fff)
+
+    def testWithinBudget(self):
+        substrate = longMantissaReal(self.OCTETS)
+
+        value, rest, elapsed = decode_time(substrate)
+
+        assert rest == b''
+        assert tuple(value) == (
+            int.from_bytes(b'\xa5' * self.OCTETS, 'big'), 2, 0)
+        assert elapsed < LINEAR_DECODE_BUDGET, \
+            'decoding a %d-octet REAL mantissa took %.2fs' % (
+                self.OCTETS, elapsed)
 
 
 class UniversalStringDecoderTestCase(BaseTestCase):

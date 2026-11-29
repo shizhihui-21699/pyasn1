@@ -174,6 +174,71 @@ class BitStringPayloadDecoder(AbstractSimplePayloadDecoder):
     protoComponent = univ.BitString(())
     supportConstructedForm = True
 
+    @staticmethod
+    def _appendFragment(octets, pendingBits, pendingBitLength,
+                        payload, trailingBits):
+        """Append one constructed-form BIT STRING fragment to the accumulator.
+
+        Fragments arrive as payload octets plus a count of trailing bits
+        they do not contribute, so the bit string is assembled bitwise
+        into *octets* (complete octets already emitted) and the
+        *pendingBits*/*pendingBitLength* pair (fewer than eight bits past
+        the last complete octet). Returns the updated pair.
+
+        A fragment declaring trailing bits shifts every fragment after
+        it, so an append need not land on an octet boundary. Each octet
+        is still copied once, which keeps assembly linear in the number
+        of fragments; assembling through
+        ``fromOctetString(prepend=...)`` instead copies the whole
+        accumulated value once per fragment, which is quadratic.
+        """
+        payloadBitLength = len(payload) * 8 - trailingBits
+
+        if payloadBitLength < 0:
+            # A fragment shorter than the trailing bits it declares is
+            # ill-formed. The prepend-based assembly rejected it from
+            # SizedInteger.__len__; raise the same exception and message.
+            raise ValueError('__len__() should return >= 0')
+
+        elif payloadBitLength:
+            if pendingBitLength or trailingBits:
+                fragmentValue = int.from_bytes(payload, 'big') >> trailingBits
+                fragmentValue |= pendingBits << payloadBitLength
+                totalBitLength = pendingBitLength + payloadBitLength
+                wholeOctets, pendingBitLength = divmod(totalBitLength, 8)
+
+                if pendingBitLength:
+                    fragmentValue, pendingBits = divmod(
+                        fragmentValue, 1 << pendingBitLength)
+
+                else:
+                    pendingBits = 0
+
+                octets += fragmentValue.to_bytes(wholeOctets, 'big')
+
+            else:
+                octets += payload
+
+        return pendingBits, pendingBitLength
+
+    def _assembleBitString(self, octets, pendingBits, pendingBitLength):
+        """Turn accumulated BIT STRING fragments into a BIT STRING value.
+
+        The trailing partial octet, if any, is right-padded with zero
+        bits and then dropped again through *padding*, so the resulting
+        object carries the exact bit length accumulated across fragments
+        (leading zero bits included).
+        """
+        if pendingBitLength:
+            octets.append(pendingBits << (8 - pendingBitLength))
+            padding = 8 - pendingBitLength
+
+        else:
+            padding = 0
+
+        return self.protoComponent.fromOctetString(
+            octets, internalFormat=True, padding=padding)
+
     def valueDecoder(self, substrate, asn1Spec,
                      tagSet=None, length=None, state=None,
                      decodeFun=None, substrateFun=None,
@@ -230,7 +295,8 @@ class BitStringPayloadDecoder(AbstractSimplePayloadDecoder):
         # All inner fragments are of the same type, treat them as octet string
         substrateFun = self.substrateCollector
 
-        bitString = self.protoComponent.fromOctetString(b'', internalFormat=True)
+        octets = bytearray()
+        pendingBits = pendingBitLength = 0
 
         current_position = substrate.tell()
 
@@ -247,10 +313,12 @@ class BitStringPayloadDecoder(AbstractSimplePayloadDecoder):
                     'Trailing bits overflow %s' % trailingBits
                 )
 
-            bitString = self.protoComponent.fromOctetString(
-                component[1:], internalFormat=True,
-                prepend=bitString, padding=trailingBits
-            )
+            pendingBits, pendingBitLength = self._appendFragment(
+                octets, pendingBits, pendingBitLength,
+                component[1:], trailingBits)
+
+        bitString = self._assembleBitString(
+            octets, pendingBits, pendingBitLength)
 
         yield self._createComponent(asn1Spec, tagSet, bitString, **options)
 
@@ -270,7 +338,8 @@ class BitStringPayloadDecoder(AbstractSimplePayloadDecoder):
         # All inner fragments are of the same type, treat them as octet string
         substrateFun = self.substrateCollector
 
-        bitString = self.protoComponent.fromOctetString(b'', internalFormat=True)
+        octets = bytearray()
+        pendingBits = pendingBitLength = 0
 
         while True:  # loop over fragments
 
@@ -293,10 +362,12 @@ class BitStringPayloadDecoder(AbstractSimplePayloadDecoder):
                     'Trailing bits overflow %s' % trailingBits
                 )
 
-            bitString = self.protoComponent.fromOctetString(
-                component[1:], internalFormat=True,
-                prepend=bitString, padding=trailingBits
-            )
+            pendingBits, pendingBitLength = self._appendFragment(
+                octets, pendingBits, pendingBitLength,
+                component[1:], trailingBits)
+
+        bitString = self._assembleBitString(
+            octets, pendingBits, pendingBitLength)
 
         yield self._createComponent(asn1Spec, tagSet, bitString, **options)
 
@@ -335,7 +406,11 @@ class OctetStringPayloadDecoder(AbstractSimplePayloadDecoder):
         # All inner fragments are of the same type, treat them as octet string
         substrateFun = self.substrateCollector
 
-        header = b''
+        # Accumulate fragments in a bytearray: every octet is copied once,
+        # so assembly stays linear in the fragment count. Concatenating with
+        # ``header += component`` copies the whole accumulated value once
+        # per fragment, which is quadratic.
+        header = bytearray()
 
         original_position = substrate.tell()
         # head = popSubstream(substrate, length)
@@ -348,7 +423,7 @@ class OctetStringPayloadDecoder(AbstractSimplePayloadDecoder):
 
             header += component
 
-        yield self._createComponent(asn1Spec, tagSet, header, **options)
+        yield self._createComponent(asn1Spec, tagSet, bytes(header), **options)
 
     def indefLenValueDecoder(self, substrate, asn1Spec,
                              tagSet=None, length=None, state=None,
@@ -365,7 +440,8 @@ class OctetStringPayloadDecoder(AbstractSimplePayloadDecoder):
         # All inner fragments are of the same type, treat them as octet string
         substrateFun = self.substrateCollector
 
-        header = b''
+        # Linear assembly, see the note in valueDecoder above
+        header = bytearray()
 
         while True:  # loop over fragments
 
@@ -384,7 +460,7 @@ class OctetStringPayloadDecoder(AbstractSimplePayloadDecoder):
 
             header += component
 
-        yield self._createComponent(asn1Spec, tagSet, header, **options)
+        yield self._createComponent(asn1Spec, tagSet, bytes(header), **options)
 
 
 class NullPayloadDecoder(AbstractSimplePayloadDecoder):
@@ -570,12 +646,12 @@ class RealPayloadDecoder(AbstractSimplePayloadDecoder):
             if not eo or not chunk:
                 raise error.PyAsn1Error('Real exponent screwed')
 
-            e = eo[0] & 0x80 and -1 or 0
-
-            while eo:  # exponent
-                e <<= 8
-                e |= eo[0]
-                eo = eo[1:]
+            # Both fields are two's-complement (exponent) and unsigned
+            # (mantissa) big-endian integers. Converting the octets in one
+            # call is linear in their number; shifting a growing integer
+            # once per octet would be quadratic in the mantissa length,
+            # which the wire lets a caller pick freely.
+            e = int.from_bytes(eo, 'big', signed=True)
 
             b = fo >> 4 & 0x03  # base bits
 
@@ -587,12 +663,8 @@ class RealPayloadDecoder(AbstractSimplePayloadDecoder):
 
             elif b == 2:  # encbase = 16
                 e *= 4
-            p = 0
 
-            while chunk:  # value
-                p <<= 8
-                p |= chunk[0]
-                chunk = chunk[1:]
+            p = int.from_bytes(chunk, 'big')  # value
 
             if fo & 0x40:  # sign bit
                 p = -p
@@ -1406,6 +1478,9 @@ class AnyPayloadDecoder(AbstractSimplePayloadDecoder):
         # All inner fragments are of the same type, treat them as octet string
         substrateFun = self.substrateCollector
 
+        # Linear assembly, see the note in OctetStringPayloadDecoder
+        chunk = bytearray(chunk)
+
         while True:  # loop over fragments
 
             for component in decodeFun(
@@ -1424,10 +1499,10 @@ class AnyPayloadDecoder(AbstractSimplePayloadDecoder):
             chunk += component
 
         if substrateFun:
-            yield chunk  # TODO: Weird
+            yield bytes(chunk)  # TODO: Weird
 
         else:
-            yield self._createComponent(asn1Spec, tagSet, chunk, **options)
+            yield self._createComponent(asn1Spec, tagSet, bytes(chunk), **options)
 
 
 # character string types
